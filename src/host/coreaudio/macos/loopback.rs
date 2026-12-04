@@ -4,19 +4,22 @@ use std::{
     ffi::{c_void, CStr},
     mem::MaybeUninit,
     ptr::NonNull,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        LazyLock,
+    },
 };
 
 static AGGREGATE_INSTANCE_COUNTER: AtomicU32 = AtomicU32::new(0);
 
-use objc2::{rc::Retained, AnyThread};
+use libloading::Library;
+use objc2::{msg_send, rc::Retained, runtime::AnyClass, AnyThread};
 use objc2_core_audio::{
     kAudioAggregateDeviceNameKey, kAudioAggregateDeviceTapAutoStartKey,
     kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey, kAudioDevicePropertyDeviceUID,
     kAudioEndPointDeviceIsPrivateKey, kAudioObjectPropertyElementMain,
     kAudioObjectPropertyScopeGlobal, kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey,
-    AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap,
-    AudioHardwareDestroyAggregateDevice, AudioHardwareDestroyProcessTap,
+    AudioHardwareCreateAggregateDevice, AudioHardwareDestroyAggregateDevice,
     AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress, CATapDescription,
     CATapMuteBehavior,
 };
@@ -30,6 +33,81 @@ use objc2_foundation::{NSArray, NSNumber, NSString};
 use super::device::Device;
 use crate::{host::coreaudio::check_os_status, Error, ErrorKind};
 type CFStringRef = *mut std::os::raw::c_void;
+
+type CreateTap = unsafe extern "C-unwind" fn(Option<&CATapDescription>, *mut AudioObjectID) -> i32;
+type DestroyTap = unsafe extern "C-unwind" fn(AudioObjectID) -> i32;
+
+struct ProcessTapApi {
+    create: CreateTap,
+    destroy: DestroyTap,
+    class: &'static AnyClass,
+    _library: Library,
+}
+
+impl ProcessTapApi {
+    fn get() -> Result<&'static Self, Error> {
+        static API: LazyLock<Option<ProcessTapApi>> = LazyLock::new(ProcessTapApi::load);
+        API.as_ref().ok_or_else(|| {
+            Error::with_message(
+                ErrorKind::UnsupportedOperation,
+                "CoreAudio loopback requires macOS 14.6 or later and the process tap API",
+            )
+        })
+    }
+
+    fn load() -> Option<Self> {
+        // Process-tap functions first appeared in 14.2, but CoreAudio loopback
+        // requires 14.6. Do not import them into binaries that only use playback.
+        if !objc2::available!(macos = 14.6) {
+            return None;
+        }
+        // SAFETY: Use the system framework and its documented function signatures.
+        // The static API owns the library for as long as the pointers can be called.
+        unsafe {
+            let library =
+                Library::new("/System/Library/Frameworks/CoreAudio.framework/CoreAudio").ok()?;
+            let create = *library
+                .get::<CreateTap>(b"AudioHardwareCreateProcessTap\0")
+                .ok()?;
+            let destroy = *library
+                .get::<DestroyTap>(b"AudioHardwareDestroyProcessTap\0")
+                .ok()?;
+            Some(Self {
+                create,
+                destroy,
+                class: AnyClass::get(c"CATapDescription")?,
+                _library: library,
+            })
+        }
+    }
+}
+
+struct ProcessTap {
+    id: AudioObjectID,
+    api: &'static ProcessTapApi,
+}
+
+impl ProcessTap {
+    fn new(description: &CATapDescription, api: &'static ProcessTapApi) -> Result<Self, Error> {
+        let mut id = MaybeUninit::uninit();
+        // SAFETY: A successful call initializes the tap ID. The matching destroy
+        // function was resolved before creation and remains callable until drop.
+        unsafe {
+            check_os_status((api.create)(Some(description), id.as_mut_ptr()))?;
+            Ok(Self {
+                id: id.assume_init(),
+                api,
+            })
+        }
+    }
+}
+
+impl Drop for ProcessTap {
+    fn drop(&mut self) {
+        // SAFETY: This owner was created with this API and owns the live tap ID.
+        unsafe { (self.api.destroy)(self.id) };
+    }
+}
 
 impl Device {
     fn uid(&self) -> Result<Retained<NSString>, Error> {
@@ -74,9 +152,8 @@ impl Device {
 /// It also doesn't implement the [`DeviceTrait`] as users shouldn't be using it. Its
 /// main purpose is to destroy the created aggregate device when loopback recording
 /// is done.
-#[derive(PartialEq, Eq)]
 pub struct LoopbackDevice {
-    pub tap_id: AudioObjectID,
+    _tap: ProcessTap,
     pub aggregate_device: Device,
 }
 
@@ -84,6 +161,7 @@ impl LoopbackDevice {
     /// Create a [`LoopbackDevice`] that records the sound
     /// output of `device`.
     pub fn from_device(device: &Device) -> Result<Self, Error> {
+        let api = ProcessTapApi::get()?;
         // 1 - Create tap
 
         let pid = std::process::id();
@@ -94,7 +172,7 @@ impl LoopbackDevice {
         let device_uid = device.uid()?;
         let tap_desc = unsafe {
             CATapDescription::initWithProcesses_andDeviceUID_withStream(
-                CATapDescription::alloc(),
+                msg_send![api.class, alloc],
                 &processes,
                 device_uid.as_ref(),
                 0,
@@ -109,13 +187,7 @@ impl LoopbackDevice {
             tap_desc.setExclusive(true); // the process list means exclude them
         };
 
-        let mut tap_obj_id: MaybeUninit<AudioObjectID> = MaybeUninit::uninit();
-        let tap_obj_id = unsafe {
-            let status =
-                AudioHardwareCreateProcessTap(Some(tap_desc.as_ref()), tap_obj_id.as_mut_ptr());
-            check_os_status(status)?;
-            tap_obj_id.assume_init()
-        };
+        let tap = ProcessTap::new(&tap_desc, api)?;
         let tap_uid = unsafe { tap_desc.UUID().UUIDString() };
 
         // 2 - Create aggregate device
@@ -134,7 +206,7 @@ impl LoopbackDevice {
         check_os_status(status)?;
 
         Ok(Self {
-            tap_id: tap_obj_id,
+            _tap: tap,
             aggregate_device: Device::new(aggregate_device_id),
         })
     }
@@ -146,7 +218,6 @@ impl Drop for LoopbackDevice {
             // We don't check status to avoid panic during `drop`
             let _status =
                 AudioHardwareDestroyAggregateDevice(self.aggregate_device.audio_device_id);
-            let _status = AudioHardwareDestroyProcessTap(self.tap_id);
         }
     }
 }
